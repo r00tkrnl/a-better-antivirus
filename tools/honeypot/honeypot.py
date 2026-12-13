@@ -165,6 +165,11 @@ def discord_ldb() -> bytes:
     ) + os.urandom(120)
 
 
+def discord_token_txt() -> bytes:
+    return ("Discord token (do not share)\r\n\r\n" + fake_discord_token() +
+            "\r\n\r\nABA honeypot decoy: this token is invalid.\r\n").encode()
+
+
 def moz_cookies() -> bytes:
     return sqlite_bytes("""
         CREATE TABLE moz_cookies (
@@ -300,18 +305,31 @@ def removable_drives() -> list[Path]:
     return roots
 
 
-def build_targets(env: Env, drives: bool) -> list[Target]:
-    """Everything the tool would plant.  No file is touched here."""
+def build_targets(env: Env, drives: bool, ssh: bool = False,
+                  browser_profiles: bool = False) -> list[Target]:
+    """Everything the tool would plant.  No file is touched here.
+
+    ssh and browser_profiles are opt-in: a fake ~/.ssh/id_rsa breaks git and
+    ssh if the real key is gone, and a real browser can adopt a fake
+    "Profile N" later.  Everything else is safe by default.
+    """
     t: list[Target] = []
     profile = env.profile
 
-    # 1. Discord token store.  If the real app is installed, leave it alone.
+    # 1. Discord tokens: the app's Local Storage (only if the app is not
+    #    installed) and two plain text files that grabbers sweep for.
     if not (env.roaming / "discord").exists():
         ldb = env.roaming / "discord" / "Local Storage" / "leveldb"
         t.append(Target("discord-token", "Discord token store", ldb / "000005.ldb",
                         discord_ldb(), why="token grabbers read Discord's Local Storage"))
         t.append(Target("discord-current", "Discord leveldb manifest", ldb / "CURRENT",
                         b"MANIFEST-000001\n", why="makes the leveldb folder look used"))
+    t.append(Target("discord-token-txt", "Discord token in a text file",
+                    env.roaming / "discord" / "token.txt", discord_token_txt(),
+                    why="grabbers sweep for token files by name"))
+    t.append(Target("desktop-discord", "Discord token on the Desktop",
+                    env.desktop / "discord_token.txt", discord_token_txt(),
+                    why="the Desktop is the first folder grabbers sweep"))
 
     # 2. API keys where dev tools and grabbers look.
     t.append(Target("env-keys", ".env with API keys", profile / ".env", env_file(),
@@ -320,8 +338,9 @@ def build_targets(env: Env, drives: bool) -> list[Target]:
     # 3. Cloud and SSH credentials.
     t.append(Target("aws-credentials", "AWS credentials", profile / ".aws" / "credentials",
                     aws_credentials(), why="grabbers copy ~/.aws"))
-    t.append(Target("ssh-key", "SSH private key", profile / ".ssh" / "id_rsa",
-                    ssh_private_key(), mode=0o600, why="grabbers copy ~/.ssh"))
+    if ssh:
+        t.append(Target("ssh-key", "SSH private key", profile / ".ssh" / "id_rsa",
+                        ssh_private_key(), mode=0o600, why="grabbers copy ~/.ssh"))
 
     # 4. A fake Firefox profile: cookies, saved logins, key database.  The
     #    browser only opens profiles listed in profiles.ini, and this one is
@@ -335,8 +354,10 @@ def build_targets(env: Env, drives: bool) -> list[Target]:
                     why="key4.db decrypts logins.json"))
 
     # 5. A fake extra profile inside each browser that is really installed.
-    for name, rel in (("Chrome", "Google/Chrome"), ("Edge", "Microsoft/Edge"),
-                      ("Brave", "BraveSoftware/Brave-Browser")):
+    #    Opt-in: the browser could adopt that profile number later.
+    browsers = (("Chrome", "Google/Chrome"), ("Edge", "Microsoft/Edge"),
+                ("Brave", "BraveSoftware/Brave-Browser")) if browser_profiles else ()
+    for name, rel in browsers:
         ud = env.local / Path(rel) / "User Data"
         if not ud.is_dir():
             continue
@@ -410,19 +431,55 @@ def is_admin() -> bool:
         return False
 
 
-def _enable_security_privilege() -> bool:
+def _winapi():
+    """The Win32 calls with real argument types.  Without these, ctypes
+    truncates a 64-bit handle such as GetCurrentProcess() and every call
+    fails even as administrator."""
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    advapi.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                                        ctypes.POINTER(ctypes.c_void_p)]
+    advapi.OpenProcessToken.restype = ctypes.c_int
+    advapi.LookupPrivilegeValueW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                             ctypes.POINTER(LUID)]
+    advapi.LookupPrivilegeValueW.restype = ctypes.c_int
+    advapi.AdjustTokenPrivileges.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                             ctypes.POINTER(TOKEN_PRIVILEGES),
+                                             ctypes.c_uint32, ctypes.c_void_p,
+                                             ctypes.c_void_p]
+    advapi.AdjustTokenPrivileges.restype = ctypes.c_int
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_ulong)]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
+    advapi.SetFileSecurityW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p]
+    advapi.SetFileSecurityW.restype = ctypes.c_int
+    return advapi, kernel
+
+
+def _enable_security_privilege() -> tuple[bool, str]:
+    advapi, kernel = _winapi()
     tok = ctypes.c_void_p()
     if not advapi.OpenProcessToken(kernel.GetCurrentProcess(),
                                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, ctypes.byref(tok)):
-        return False
+        return False, f"OpenProcessToken failed (error {ctypes.get_last_error()})"
     try:
         luid = LUID()
         if not advapi.LookupPrivilegeValueW(None, "SeSecurityPrivilege", ctypes.byref(luid)):
-            return False
+            return False, f"LookupPrivilegeValue failed (error {ctypes.get_last_error()})"
         tp = TOKEN_PRIVILEGES(1, (LUID_AND_ATTRIBUTES * 1)(LUID_AND_ATTRIBUTES(luid, SE_PRIVILEGE_ENABLED)))
-        return bool(advapi.AdjustTokenPrivileges(tok, False, ctypes.byref(tp), 0, None, None))
+        ctypes.set_last_error(0)
+        advapi.AdjustTokenPrivileges(tok, False, ctypes.byref(tp), 0, None, None)
+        err = ctypes.get_last_error()
+        if err == 1300:  # ERROR_NOT_ALL_ASSIGNED
+            return False, "the account does not hold SeSecurityPrivilege (run as administrator)"
+        if err:
+            return False, f"AdjustTokenPrivileges failed (error {err})"
+        return True, ""
     finally:
         kernel.CloseHandle(tok)
 
@@ -431,9 +488,10 @@ def set_read_audit(path: Path) -> tuple[bool, str]:
     """Put 'audit success for read/write/delete by Everyone' on path."""
     if not IS_WINDOWS:
         return False, "file auditing is Windows-only"
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    if not _enable_security_privilege():
-        return False, "needs an administrator (SeSecurityPrivilege)"
+    ok, why = _enable_security_privilege()
+    if not ok:
+        return False, why
+    advapi, kernel = _winapi()
     sddl = f"S:(AU;SA;0x{AUDIT_MASK:X};;;WD)"
     sd = ctypes.c_void_p()
     if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -444,20 +502,41 @@ def set_read_audit(path: Path) -> tuple[bool, str]:
             return False, f"SetFileSecurity failed (error {ctypes.get_last_error()})"
         return True, ""
     finally:
-        ctypes.WinDLL("kernel32").LocalFree(sd)
+        kernel.LocalFree(sd)
+
+
+FILE_SYSTEM_GUID = "{0CCE921D-69AE-11D9-BED3-505054503030}"
+
+
+def file_system_audit_on() -> bool | None:
+    """Is 'Audit File System' success auditing on?  None if it can't be read."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        out = subprocess.run(["auditpol", "/get", f"/subcategory:{FILE_SYSTEM_GUID}", "/r"],
+                             capture_output=True, text=True, errors="replace", timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    for line in out.stdout.splitlines():
+        parts = [p.strip('"') for p in line.split(",")]
+        if len(parts) >= 5 and "File System" in parts[2]:
+            return parts[4].lower().startswith("success")
+    return None
 
 
 def clear_read_audit(path: Path) -> None:
     if not IS_WINDOWS or not path.exists():
         return
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    if not _enable_security_privilege():
+    if not _enable_security_privilege()[0]:
         return
+    advapi, kernel = _winapi()
     sd = ctypes.c_void_p()
     if advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             ctypes.c_wchar_p("S:"), 1, ctypes.byref(sd), None):
         advapi.SetFileSecurityW(ctypes.c_wchar_p(str(path)), SACL_SECURITY_INFORMATION, sd)
-        ctypes.WinDLL("kernel32").LocalFree(sd)
+        kernel.LocalFree(sd)
 
 
 # --------------------------------------------------------------------------
@@ -524,7 +603,9 @@ Run `plan` first if you want to see the list.  Press Ctrl+C to stop.
 def plant(args) -> int:
     env = user_env(Path(args.root) if args.root else None)
     home = Path(args.home) if args.home else default_home(env)
-    targets = build_targets(env, drives=not getattr(args, "no_drives", False))
+    targets = build_targets(env, drives=not getattr(args, "no_drives", False),
+                            ssh=getattr(args, "ssh", False),
+                            browser_profiles=getattr(args, "browser_profiles", False))
     dry = getattr(args, "dry_run", False) or args.command == "plan"
     trigger = getattr(args, "trigger", "both")
 
@@ -591,6 +672,10 @@ def plant(args) -> int:
     if trigger in ("sacl", "both"):
         if audit_ok:
             print("File-system auditing (SACL) is on: reads land in the Security log (event 4663).")
+            if file_system_audit_on() is False:
+                print("Warning: 'Audit File System' success auditing is off, so no events will "
+                      "appear. As administrator: auditpol /set "
+                      f"/subcategory:{FILE_SYSTEM_GUID} /success:enable")
         else:
             print(f"SACL not applied ({audit_note or 'not every file took it'}); "
                   f"the polling watcher is the fallback.")
@@ -758,13 +843,18 @@ def cmd_watch(args) -> int:
     if args.trigger in ("sacl", "both") and audit_paths:
         print(f"Also reading the Security log for SACL hits on {len(audit_paths)} file(s) "
               f"(needs admin).")
+    if args.trigger == "sacl" and not audit_paths:
+        print("No decoy has a SACL. Plant with --trigger sacl as administrator first.",
+              file=sys.stderr)
+        return 2
 
     deadline = time.monotonic() + args.seconds if args.seconds else None
     seen_sacl: set[str] = set()
     try:
         while deadline is None or time.monotonic() < deadline:
-            for event, rec in watch_once(recs, baseline):
-                alert(home, event, rec)
+            if args.trigger in ("watch", "both"):
+                for event, rec in watch_once(recs, baseline):
+                    alert(home, event, rec)
             if audit_paths:
                 for hit in security_log_reads(audit_paths):
                     if hit.lower() not in seen_sacl:
@@ -840,6 +930,9 @@ def build_parser() -> argparse.ArgumentParser:
     plan = sub.add_parser("plan", help="dry run: show what would be planted")
     common(plan)
     plan.add_argument("--no-drives", action="store_true", help="skip removable drives")
+    plan.add_argument("--ssh", action="store_true", help="also plant a fake ~/.ssh/id_rsa")
+    plan.add_argument("--browser-profiles", action="store_true",
+                      help="also plant a fake Profile N inside real browsers")
     plan.set_defaults(func=plant)
 
     pl = sub.add_parser("plant", help="plant the decoys")
@@ -847,6 +940,9 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     pl.add_argument("--dry-run", action="store_true", help="show the plan, write nothing")
     pl.add_argument("--no-drives", action="store_true", help="skip removable drives")
+    pl.add_argument("--ssh", action="store_true", help="also plant a fake ~/.ssh/id_rsa")
+    pl.add_argument("--browser-profiles", action="store_true",
+                    help="also plant a fake Profile N inside real browsers")
     pl.add_argument("--trigger", choices=["watch", "sacl", "both"], default="both",
                     help="read detection: SACL if admin, else the watcher (default: both)")
     pl.set_defaults(func=plant)

@@ -196,7 +196,7 @@ Longer guides on the website: [What is an infostealer?](https://abetterantivirus
 
 ## Standalone decoy honeypot
 
-`tools/honeypot/honeypot.py` is a small Python tool for a PC where you don't want to install ABA. It plants fake credentials where stealers look first — a Discord token, `.env` API keys, `~/.aws/credentials`, `~/.ssh/id_rsa`, Firefox/Chrome cookies and logins, wallet files and a Desktop `passwords.txt` — and alerts when one is read. Every value is invalid. No admin rights, no service, no persistence, and a manifest so `remove` deletes only the files it planted.
+`tools/honeypot/honeypot.py` is a small Python tool for a PC where you don't want to install ABA. It plants fake credentials where stealers look first — a Discord token (in Local Storage and in two text files), `.env` API keys, `~/.aws/credentials`, Firefox cookies and logins, wallet files and a Desktop `passwords.txt` — and alerts when one is read. Every value is invalid. No admin rights, no service, no persistence, and a manifest so `remove` deletes only the files it planted. Removable drives are included by default; `--no-drives` skips them. Two riskier decoys are opt-in: `--ssh` for `~/.ssh/id_rsa` and `--browser-profiles` for a fake profile inside a real browser.
 
 ```
 python tools/honeypot/honeypot.py plan           # dry run

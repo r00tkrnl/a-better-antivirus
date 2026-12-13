@@ -13,13 +13,14 @@ it made and that are still unchanged.
 | Decoy | Where | Why |
 |---|---|---|
 | Discord token | `%APPDATA%\discord\Local Storage\leveldb\000005.ldb` | token grabbers read Discord's Local Storage |
+| Discord token text files | `Desktop\discord_token.txt`, `%APPDATA%\discord\token.txt` | grabbers sweep for token files |
 | `.env` with API keys | your profile root | stealers grep for `.env`, `sk-`, `ghp_`, `AKIA` |
 | AWS credentials | `~/.aws/credentials` | grabbers copy `~/.aws` |
-| SSH private key | `~/.ssh/id_rsa` | grabbers copy `~/.ssh` |
 | Firefox cookies/logins | a second profile folder | stealers take every profile |
-| Chrome/Edge/Brave logins + cookies | a new `Profile N` in each browser you have | a profile the browser does not know |
 | Wallet JSON and `wallet.dat` | Documents | crypto stealers grep for seed/xprv/wallet |
 | `passwords.txt` | Desktop, removable drives | the first folders file grabbers sweep |
+| SSH private key | `~/.ssh/id_rsa` | opt-in with `--ssh`; a fake key breaks git/ssh if the real one is gone |
+| Chrome/Edge/Brave logins + cookies | a new `Profile N` | opt-in with `--browser-profiles`; a browser can adopt that number |
 
 Every secret contains `FAKE`, or is random in a way the service rejects.
 Nothing here can log in to an account.  An existing file is never overwritten:
@@ -39,7 +40,8 @@ python tools/honeypot/honeypot.py selftest        # prove read detection in a te
 
 `--root DIR` uses a sandbox instead of your profile, `--home DIR` moves the
 manifest and log, `--no-drives` skips removable drives, and `--trigger watch`
-turns off the SACL attempt.
+turns off the SACL attempt.  `--ssh` and `--browser-profiles` turn on the two
+opt-in decoys above.  The default list plants neither.
 
 ## How a read is detected
 
@@ -47,8 +49,10 @@ Two triggers, both optional:
 
 1. **SACL (best, Windows, needs admin).** `plant` sets an audit rule on each
    decoy: successful read, write, execute and delete by `Everyone`.  Reads land
-   in the Security log as event 4663.  `watch` reads that log.  Without admin,
-   the rule cannot be set and the tool says so.
+   in the Security log as event 4663, but only if the "Audit File System"
+   success policy is on as well.  `plant` warns when it is off and prints the
+   `auditpol` command to fix it.  `watch` reads that log.  Without admin, the
+   rule cannot be set and the tool says so.
 2. **Polling watcher (fallback, no admin).**  `watch` compares each decoy's
    last-access and last-write time every 0.5 s.  A newer access time is a read;
    a changed size or write time is a modification.  This needs the file system

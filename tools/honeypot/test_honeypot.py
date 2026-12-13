@@ -76,6 +76,31 @@ class PlanAndPlant(unittest.TestCase):
             self.assertTrue(keeper.exists())
             self.assertIn("the real app moved in", keeper.read_text())
 
+    def test_ssh_and_browser_profiles_are_opt_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = sandbox(td)
+            (root / "AppData" / "Local" / "Google" / "Chrome" / "User Data").mkdir(parents=True)
+            with redirect_stdout(io.StringIO()):
+                h.main(["plan", "--root", td])
+            self.assertFalse((root / ".ssh" / "id_rsa").exists())
+            env = h.user_env(root)
+            ids = {t.id for t in h.build_targets(env, drives=False)}
+            self.assertNotIn("ssh-key", ids)
+            self.assertNotIn("chrome-logins", ids)
+            ids = {t.id for t in h.build_targets(env, drives=False, ssh=True, browser_profiles=True)}
+            self.assertIn("ssh-key", ids)
+            self.assertIn("chrome-logins", ids)
+
+    def test_discord_token_text_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = sandbox(td)
+            with redirect_stdout(io.StringIO()):
+                h.main(["plant", "--root", td, "--yes"])
+            for p in (root / "Desktop" / "discord_token.txt",
+                      root / "AppData" / "Roaming" / "discord" / "token.txt"):
+                self.assertTrue(p.exists())
+                self.assertRegex(p.read_text(), r"\.[A-Za-z0-9]{6}\.")
+
     def test_env_decoys_contain_fake_api_keys(self):
         with tempfile.TemporaryDirectory() as td:
             root = sandbox(td)
