@@ -194,6 +194,19 @@ Longer guides on the website: [What is an infostealer?](https://abetterantivirus
 
 - **Frozen means frozen.** A stealer is rarely one process, and anything running as you can un-suspend a suspended process. ABA freezes the whole thing — the reader and what it started, the unsigned loader or script host that started *it*, and other running copies of the same file — and holds them in a frozen job object that only the ABA service can reach, so no accomplice can thaw them (`aba resume` and `aba release` ask the service to). Windows' own processes are never frozen, checked by the real file on disk: a stealer that calls itself `svchost.exe` is.
 
+## Standalone decoy honeypot
+
+`tools/honeypot/honeypot.py` is a small Python tool for a PC where you don't want to install ABA. It plants fake credentials where stealers look first — a Discord token, `.env` API keys, `~/.aws/credentials`, `~/.ssh/id_rsa`, Firefox/Chrome cookies and logins, wallet files and a Desktop `passwords.txt` — and alerts when one is read. Every value is invalid. No admin rights, no service, no persistence, and a manifest so `remove` deletes only the files it planted.
+
+```
+python tools/honeypot/honeypot.py plan           # dry run
+python tools/honeypot/honeypot.py plant --yes    # plant
+python tools/honeypot/honeypot.py watch          # alert on a read
+python tools/honeypot/honeypot.py remove --yes
+```
+
+Reads are detected with a file-system audit rule (SACL, needs admin) or, without admin, by polling last-access times. See [tools/honeypot/README.md](tools/honeypot/README.md).
+
 ## Everyday use
 
 ```
