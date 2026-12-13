@@ -44,6 +44,7 @@ TOOL = "aba-honeypot"
 VERSION = "1.0"
 MANIFEST_NAME = "manifest.json"
 LOG_NAME = "alerts.log"
+LOCK_NAME = "watch.pid"
 IS_WINDOWS = os.name == "nt"
 ALNUM = string.ascii_letters + string.digits
 RNG = random.SystemRandom()
@@ -669,6 +670,12 @@ def plant(args) -> int:
 
     print(f"\nPlanted {len(planned)} file(s), skipped {len(skipped)}. "
           f"Manifest: {manifest_path(home)}")
+    redirected = [f["path"] for f in man.get("files", [])
+                  if str(Path(f["path"]).resolve()).lower() != f["path"].lower()]
+    if redirected:
+        print(f"WARNING: this Python redirects writes for {len(redirected)} path(s) "
+              f"(a Microsoft Store package). A stealer will not see them. "
+              f"Use a python.org Python and plant again.", file=sys.stderr)
     if trigger in ("sacl", "both"):
         if audit_ok:
             print("File-system auditing (SACL) is on: reads land in the Security log (event 4663).")
@@ -820,13 +827,94 @@ def watch_once(recs: list[dict], baseline: dict[str, tuple[int, int, int]]) -> l
     return events
 
 
+def _pid_alive(pid: int) -> bool:
+    """True if a process with this id exists."""
+    if pid <= 0:
+        return False
+    if IS_WINDOWS:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def take_lock(home: Path) -> tuple[Path | None, int | None]:
+    """Make sure one watcher runs.  Returns (lock path, other pid)."""
+    home.mkdir(parents=True, exist_ok=True)
+    lock = home / LOCK_NAME
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                other = int(lock.read_text(encoding="utf-8").strip() or 0)
+            except (OSError, ValueError):
+                other = 0
+            if other and other != os.getpid() and _pid_alive(other):
+                return None, other
+            try:
+                lock.unlink()  # stale: the process is gone
+            except OSError:
+                return None, other
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+        return lock, None
+    return None, 0
+
+
+def release_lock(lock: Path | None) -> None:
+    if lock is None:
+        return
+    try:
+        if lock.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            lock.unlink()
+    except OSError:
+        pass
+
+
+def ensure_stdio(home: Path) -> None:
+    """pythonw has no console.  Keep startup and error text in a file."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    home.mkdir(parents=True, exist_ok=True)
+    out = open(home / "watch.out", "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = out
+    if sys.stderr is None:
+        sys.stderr = out
+
+
 def cmd_watch(args) -> int:
     env = user_env(Path(args.root) if args.root else None)
     home = Path(args.home) if args.home else default_home(env)
+    ensure_stdio(home)
+    lock, other = take_lock(home)
+    if lock is None:
+        print(f"{TOOL}: another watcher is already running (pid {other}). "
+              f"This copy exits. Lock: {home / LOCK_NAME}")
+        return 3
     recs = load_manifest(home).get("files", [])
     if not recs:
         print("No decoys to watch. Plant some first: python honeypot.py plant --yes",
               file=sys.stderr)
+        release_lock(lock)
         return 2
 
     baseline: dict[str, tuple[int, int, int]] = {}
@@ -846,6 +934,7 @@ def cmd_watch(args) -> int:
     if args.trigger == "sacl" and not audit_paths:
         print("No decoy has a SACL. Plant with --trigger sacl as administrator first.",
               file=sys.stderr)
+        release_lock(lock)
         return 2
 
     deadline = time.monotonic() + args.seconds if args.seconds else None
@@ -864,6 +953,8 @@ def cmd_watch(args) -> int:
             time.sleep(args.interval)
     except KeyboardInterrupt:
         print("\nStopped.")
+    finally:
+        release_lock(lock)
     return 0
 
 

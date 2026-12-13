@@ -60,7 +60,13 @@ Two triggers, both optional:
    does not, use the SACL trigger.
 
 Alerts go to the console and to `%LOCALAPPDATA%\ABA-Honeypot\alerts.log`
-(JSON lines).  Set `ABA_HONEYPOT_WEBHOOK` to a URL to also POST each alert as
+(JSON lines).  `watch` takes a pid lock in that folder, so a second copy exits
+with code 3 instead of watching twice.  Under `pythonw.exe` there is no console,
+so startup text and errors go to `watch.out` in the same folder.
+
+Use a python.org Python, not the Microsoft Store package: the Store version
+redirects new folders under `AppData` into its package `LocalCache`, where a
+stealer does not look.  `plant` warns when it sees that.  Set `ABA_HONEYPOT_WEBHOOK` to a URL to also POST each alert as
 JSON; it is off unless the variable is set.
 
 ## Safety limits
@@ -68,7 +74,8 @@ JSON; it is off unless the variable is set.
 - Never deletes or overwrites a real file.
 - `remove` deletes a file only if its SHA-256 still matches the manifest; a
   changed file is kept and reported.
-- No scheduled task, service, registry key or startup entry.
+- No scheduled task, service, registry key or startup entry of its own.  A
+  launcher you add (see `RUNNING.md`) starts `watch` at logon.
 - Never writes to `Windows`, `Program Files` or other system folders.
 - The default trigger asks for admin only for the SACL; `--trigger watch`
   needs nothing.
